@@ -43,7 +43,7 @@ similar = "3.2.1"
 unicode-segmentation = "1.13.3"
 slint = "1.16.1"
 slint-build = "1.16.1"
-rfd = "0.17.2"
+rfd = "0.18.0"
 # 0.41.0+ is patched for RUSTSEC-2026-0194 / RUSTSEC-2026-0195
 # (quadratic attribute parsing and unbounded namespace allocation on untrusted XML);
 # 0.42.0 adopts UTF-8 `&str` event types and tightens namespace binding caps.
