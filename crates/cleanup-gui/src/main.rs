@@ -1,50 +1,136 @@
-//! LLM Cleanup by Olib AI (`aiclean-gui`) — a polished native desktop app over
-//! `cleanup-core`, built with Slint.
-//! Choose a file, pick a level and an output format, see how many AI fingerprints were cleaned,
-//! save. Thin frontend: all work is done by the same core/rules/convert as the CLI. (Native OS
-//! file-drop is still experimental in Slint 1.16, so the drop card opens a file picker on click.)
+//! LLM Cleanup by Olib AI (`aiclean-gui`) — native desktop app over
+//! `cleanup-core`, `cleanup-formats`, `cleanup-rules`, and `cleanup-convert`.
+//!
+//! Features:
+//! - Drag-and-drop (via Slint's winit backend) AND native Windows file/folder pickers (`rfd`)
+//! - Single File Mode and Batch Folder Mode (`.docx`, `.md`, `.txt`, `.html`, `.pdf`, images)
+//! - Cleanup Level selector (Light / Standard / Aggressive) with live core rule counts
+//! - Optional custom YAML/JSON rule pack (`--pack`) loader
+//! - Toggles for stripping `.docx` metadata/author properties, overwrite vs. `.cleaned.<ext>`,
+//!   and opt-in 5-gram dewatermarking
+//! - Interactive Scan / Preview Diff (non-destructive) with category badges and side-by-side
+//!   Before / After diff viewer (with invisible Unicode visualized as `[ZWSP]`, `[NNBSP]`, …)
+//! - Clean & Save with background progress bar and Open Output Folder button
+//! - Live Active Rules & Provider Coverage viewer
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod docx_meta;
+mod engine;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc::{self, Sender};
+use std::time::Duration;
 
-use cleanup_convert::Target;
-use cleanup_core::{CleanupLevel, Ctx, clean, cleaned_sibling_path, ensure_output_extension};
-use cleanup_formats::formatter_for_path;
-use cleanup_rules::builtin_rules;
+use cleanup_core::CleanupLevel;
+use engine::{
+    CategoryCounts, CleanOptions, FileScanResult, LoadedPack, SUPPORTED_EXTENSIONS,
+    clean_file_to_outcome, coverage_summary_text, discover_supported_files, format_label_for_path,
+    is_supported_file, level_descriptions, load_custom_pack, open_folder_in_explorer,
+    rules_summary_text, scan_file, target_from_idx, write_outcome,
+};
+use slint::{ComponentHandle, ModelRc, VecModel};
 
 slint::include_modules!();
 
-/// User-visible application name (window title, bundle display name).
+/// User-visible application name.
 pub const APP_NAME: &str = "LLM Cleanup by Olib AI";
 
-/// Resolve the path a cleaned file is really written to. The native save dialog does
-/// not guarantee an extension on every platform (and a user can delete or stale-edit
-/// the suggested one), so the chosen path is always reconciled with the extension of
-/// the format being written before any bytes touch disk.
-fn resolve_save_path(chosen: &std::path::Path, out_ext: &str) -> PathBuf {
-    ensure_output_extension(chosen, out_ext)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppMode {
+    SingleFile,
+    BatchFolder,
 }
 
-#[derive(Default)]
-struct State {
-    file: Option<PathBuf>,
+enum WorkerMsg {
+    Progress {
+        fraction: f32,
+        status: String,
+    },
+    ScanDone {
+        results: Vec<FileScanResult>,
+    },
+    CleanDone {
+        total_files: usize,
+        saved: usize,
+        skipped: usize,
+        failed: Vec<String>,
+        last_dir: Option<PathBuf>,
+        last_saved_path: Option<PathBuf>,
+    },
+}
+
+struct AppState {
+    mode: AppMode,
+    single_file: Option<PathBuf>,
+    batch_folder: Option<PathBuf>,
+    batch_files: Vec<PathBuf>,
     level: CleanupLevel,
+    strip_metadata: bool,
+    overwrite: bool,
+    dewatermark: bool,
     target_idx: i32,
-    cleaned: Option<Vec<u8>>,
-    assets: Vec<(String, Vec<u8>)>,
-    out_ext: String,
+    custom_pack: Option<LoadedPack>,
+    scan_results: Vec<FileScanResult>,
+    selected_batch_idx: usize,
+    last_output_dir: Option<PathBuf>,
+    is_busy: bool,
+    worker_tx: Sender<WorkerMsg>,
 }
 
-struct PreparedOutput {
-    bytes: Vec<u8>,
-    assets: Vec<(String, Vec<u8>)>,
-    out_ext: String,
-    cleaned: usize,
-    flagged: usize,
-    detail: String,
+impl AppState {
+    fn new(worker_tx: Sender<WorkerMsg>) -> Self {
+        Self {
+            mode: AppMode::SingleFile,
+            single_file: None,
+            batch_folder: None,
+            batch_files: Vec::new(),
+            level: CleanupLevel::Standard,
+            strip_metadata: true,
+            overwrite: false,
+            dewatermark: false,
+            target_idx: 0,
+            custom_pack: None,
+            scan_results: Vec::new(),
+            selected_batch_idx: 0,
+            last_output_dir: None,
+            is_busy: false,
+            worker_tx,
+        }
+    }
+}
+
+impl AppState {
+    fn options(&self) -> CleanOptions {
+        CleanOptions {
+            level: self.level,
+            dewatermark: self.dewatermark,
+            strip_metadata: self.strip_metadata,
+            overwrite: self.overwrite,
+            custom_pack: self.custom_pack.clone(),
+            target: if self.mode == AppMode::SingleFile {
+                target_from_idx(self.target_idx)
+            } else {
+                None
+            },
+        }
+    }
+
+    fn active_paths(&self) -> Vec<PathBuf> {
+        match self.mode {
+            AppMode::SingleFile => self.single_file.iter().cloned().collect(),
+            AppMode::BatchFolder => self.batch_files.clone(),
+        }
+    }
+
+    fn has_input(&self) -> bool {
+        match self.mode {
+            AppMode::SingleFile => self.single_file.is_some(),
+            AppMode::BatchFolder => !self.batch_files.is_empty(),
+        }
+    }
 }
 
 fn level_from_i32(n: i32) -> CleanupLevel {
@@ -63,197 +149,427 @@ fn level_to_i32(l: CleanupLevel) -> i32 {
     }
 }
 
-/// Map the "Convert to" combo index to a target format (0 = same as input).
-fn target_from_idx(n: i32) -> Option<Target> {
-    match n {
-        1 => Some(Target::Markdown),
-        2 => Some(Target::Text),
-        3 => Some(Target::Docx),
-        4 => Some(Target::Pdf),
-        _ => None,
+fn category_kind(cat: engine::ScanCategory) -> i32 {
+    match cat {
+        engine::ScanCategory::XmlChatTags => 0,
+        engine::ScanCategory::InvisibleUnicode => 1,
+        engine::ScanCategory::AiTypography => 2,
+        engine::ScanCategory::Metadata => 3,
+        engine::ScanCategory::Other => 4,
     }
 }
 
-/// Rule IDs are useful in the CLI and logs, but make a noisy consumer-facing report.
-/// Keep the desktop report in plain language while retaining a readable fallback for
-/// data-driven rules added to the built-in pack.
-fn friendly_rule_name(rule_id: &str) -> String {
-    let known = match rule_id {
-        "typo.mojibake.repair" => "Encoding damage",
-        "typo.html-entities.decode" => "HTML entities",
-        "typo.invisibles.strip" => "Invisible characters",
-        "unicode.ansi.strip" => "Terminal escape sequences",
-        "unicode.controls.strip" => "Control characters",
-        "unicode.smuggled.strip" => "Smuggled Unicode characters",
-        "unicode.fillers.strip" => "Invisible filler glyphs",
-        "unicode.spaces.normalize" => "Unusual spaces",
-        "unicode.bidi.strip-overrides" => "Text-direction overrides",
-        "unicode.bidi.flag" => "Text-direction controls",
-        "unicode.private-use.flag" | "unicode.private-use.strip" => "Private-use characters",
-        "unicode.combining.flag" => "Stacked combining marks",
-        "unicode.zero-width.flag" | "unicode.zero-width.strip" => "Zero-width joiners",
-        "unicode.whitespace-stego.flag" | "unicode.whitespace-stego.strip" => {
-            "Steganographic trailing whitespace"
-        }
-        "unicode.math-styled.flag" | "unicode.math-styled.normalize" => {
-            "Mathematical styled letters"
-        }
-        "unicode.confusables.flag" => "Mixed-script lookalikes",
-        "watermark.ngram-disrupt" => "Statistical watermark windows",
-        "typo.quotes.straighten" => "Curly quotes and apostrophes",
-        "typo.ligatures.expand" => "Typographic ligatures",
-        "typo.ellipsis.expand" => "Ellipsis characters",
-        "typo.hyphens.normalize" => "Special hyphens",
-        "typo.en-dash.to-hyphen" => "En dashes",
-        "typo.em-dash.to-comma" => "Em dashes",
-        "typo.fullwidth.normalize" => "Full-width punctuation",
-        "typo.cjk-punctuation.normalize" => "CJK punctuation",
-        "typo.detokenizer.normalize" => "Tokenizer spacing artifacts",
-        "markers.chat-tokens" | "markers.chat-tokens.strip" => "Chat-template tokens",
-        "markers.chat-tokens.pattern" => "Unrecognized chat tokens",
-        "markers.citation-artifacts" => "Citation artifacts",
-        "markers.citation-brackets" | "markers.citation-brackets.strip" => "Citation markers",
-        "markers.private-use-citations" | "markers.private-use-citations.strip" => {
-            "Private-use citation markers"
-        }
-        "markers.turn-citations" | "markers.turn-citations.strip" => "Citation identifiers",
-        "markers.gemini-citations" | "markers.gemini-citations.strip" => {
-            "Gemini grounding citations"
-        }
-        "markers.c2pa-text-manifest" => "Invisible C2PA text manifests",
-        "markers.c2pa-structured-manifest" | "markers.c2pa-structured-manifest.strip" => {
-            "C2PA structured-text manifests"
-        }
-        "markers.ai-tracking-urls" | "markers.ai-tracking-urls.strip" => "AI tracking parameters",
-        "markers.legacy-citations.strip" => "Legacy citation markers",
-        "markers.claude-prompt-fingerprint" => "Claude Code prompt fingerprints",
-        "markers.agent-trailers" | "markers.agent-trailer-lines" => "AI attribution trailers",
-        "markers.tool-calls" => "Tool-call scaffolding",
-        "markers.reasoning-block" | "markers.reasoning-trace" => "Reasoning traces",
-        "markers.model-identifiers" => "Model identifiers",
-        "markers.chat-ui-disclaimer" | "markers.chat-ui-disclaimer.strip" => "Chat UI disclaimers",
-        "markers.chat-ui-residue" => "Chat interface residue",
-        "markers.html-tags" => "Raw HTML tags",
-        "container.pdf-info-metadata" => "PDF document information",
-        "container.pdf-xmp-metadata" => "PDF XMP metadata",
-        "container.pdf-embedded-image" => "Embedded image provenance",
-        "container.pdf-undecodable-text" => "Text without a Unicode map",
-        "container.pdf-no-extractable-text" => "Scanned or image-only pages",
-        "container.pdf-signature" => "Digital signature",
-        _ => {
-            let mut parts: Vec<&str> = rule_id.split('.').skip(1).collect();
-            if parts.last().is_some_and(|part| {
-                matches!(
-                    *part,
-                    "strip" | "flag" | "normalize" | "repair" | "decode" | "expand"
-                )
-            }) {
-                parts.pop();
-            }
-            let mut label = parts.join(" ").replace(['-', '_'], " ");
-            if let Some(first) = label.chars().next() {
-                let uppercase = first.to_uppercase().to_string();
-                label.replace_range(..first.len_utf8(), &uppercase);
-            }
-            return label;
-        }
-    };
-    known.to_string()
+fn to_slint_diffs(rows: &[engine::DiffRow]) -> ModelRc<DiffRowData> {
+    let data: Vec<DiffRowData> = rows
+        .iter()
+        .map(|r| DiffRowData {
+            location: r.location.clone().into(),
+            rule_label: r.rule_label.clone().into(),
+            category_label: r.category.label().into(),
+            category_kind: category_kind(r.category),
+            before_text: r.before.clone().into(),
+            after_text: r.after.clone().into(),
+            is_metadata: r.is_metadata,
+        })
+        .collect();
+    ModelRc::new(VecModel::from(data))
 }
 
 fn main() -> Result<(), slint::PlatformError> {
-    // Slint 1.16 asks winit for a transparent window on every platform. On macOS that
-    // also makes the native title bar transparent, leaving the traffic lights over the
-    // desktop. This app is fully opaque, so keep both its content and native frame opaque.
+    // Keep window opaque on macOS (Slint 1.16 defaults to transparent attributes).
     #[cfg(target_os = "macos")]
     slint::BackendSelector::new()
         .with_winit_window_attributes_hook(|attributes| attributes.with_transparent(false))
         .select()?;
 
     let ui = AppWindow::new()?;
-    // Show the workspace version (Cargo.toml) in the header; the Slint default is a
-    // fallback for design-time previews only, so the two can never drift silently.
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     let _ = APP_NAME;
     register_fonts();
-    let state = Rc::new(RefCell::new(State::default()));
 
+    let descs = level_descriptions();
+    ui.set_light_desc(descs[0].clone().into());
+    ui.set_standard_desc(descs[1].clone().into());
+    ui.set_aggressive_desc(descs[2].clone().into());
+
+    let (worker_tx, worker_rx) = mpsc::channel::<WorkerMsg>();
+    let state = Rc::new(RefCell::new(AppState::new(worker_tx)));
+    refresh_rules_coverage(&ui, &state.borrow());
+
+    // Poll background worker messages safely on the UI thread.
+    let worker_timer = slint::Timer::default();
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
-        ui.on_browse(move || {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter(
-                    "documents & media",
-                    &[
-                        "md", "markdown", "txt", "html", "htm", "docx", "pdf", "png", "jpg",
-                        "jpeg", "webp", "svg",
-                    ],
-                )
-                .pick_file()
-            {
-                state.borrow_mut().file = Some(path);
-                refresh(&ui_weak, &state);
+        worker_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(35),
+            move || {
+                while let Ok(msg) = worker_rx.try_recv() {
+                    match msg {
+                        WorkerMsg::Progress { fraction, status } => {
+                            if let Some(ui) = ui_weak.upgrade() {
+                                ui.set_progress(fraction);
+                                ui.set_status(status.into());
+                            }
+                        }
+                        WorkerMsg::ScanDone { results } => {
+                            {
+                                let mut s = state.borrow_mut();
+                                s.is_busy = false;
+                                s.scan_results = results;
+                                s.selected_batch_idx = 0;
+                            }
+                            if let Some(ui) = ui_weak.upgrade() {
+                                ui.set_is_busy(false);
+                                ui.set_progress(1.0);
+                                ui.set_did_scan(true);
+                            }
+                            display_scan_results(&ui_weak, &state);
+                        }
+                        WorkerMsg::CleanDone {
+                            total_files,
+                            saved,
+                            skipped,
+                            failed,
+                            last_dir,
+                            last_saved_path,
+                        } => {
+                            {
+                                let mut s = state.borrow_mut();
+                                s.is_busy = false;
+                                if let Some(ref d) = last_dir {
+                                    s.last_output_dir = Some(d.clone());
+                                }
+                            }
+                            if let Some(ui) = ui_weak.upgrade() {
+                                ui.set_is_busy(false);
+                                ui.set_progress(1.0);
+                                ui.set_has_output(last_dir.is_some());
+                                if !failed.is_empty() && saved == 0 {
+                                    ui.set_has_error(true);
+                                    ui.set_status(format!("Failed: {}", failed.join(" | ")).into());
+                                } else if total_files == 1 {
+                                    if let Some(dest) = last_saved_path {
+                                        ui.set_status(
+                                            format!("Saved cleaned file to {}", dest.display())
+                                                .into(),
+                                        );
+                                    } else {
+                                        ui.set_status("File was already clean.".into());
+                                    }
+                                } else {
+                                    let mut msg = format!("Done · Saved {saved} file(s)");
+                                    if skipped > 0 {
+                                        msg.push_str(&format!(", {skipped} already clean"));
+                                    }
+                                    if !failed.is_empty() {
+                                        msg.push_str(&format!(", {} failed", failed.len()));
+                                    }
+                                    ui.set_status(msg.into());
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    // Hook native OS drag-and-drop through Slint's winit backend.
+    {
+        use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.window().on_winit_window_event(move |_win, event| {
+            match event {
+                winit::event::WindowEvent::HoveredFile(_) => {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_is_dragging(true);
+                    }
+                    EventResult::Propagate
+                }
+                winit::event::WindowEvent::HoveredFileCancelled => {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_is_dragging(false);
+                    }
+                    EventResult::Propagate
+                }
+                winit::event::WindowEvent::DroppedFile(path) => {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_is_dragging(false);
+                    }
+                    handle_dropped_path(&ui_weak, &state, path.clone());
+                    EventResult::PreventDefault
+                }
+                _ => EventResult::Propagate,
             }
         });
     }
 
+    // Mode toggle (Single File / Batch Folder)
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_set_mode(move |m| {
+            {
+                let mut s = state.borrow_mut();
+                if s.is_busy {
+                    return;
+                }
+                s.mode = if m == 1 {
+                    AppMode::BatchFolder
+                } else {
+                    AppMode::SingleFile
+                };
+                s.scan_results.clear();
+                s.selected_batch_idx = 0;
+            }
+            sync_input_ui(&ui_weak, &state);
+            clear_scan_ui(&ui_weak);
+        });
+    }
+
+    // Browse button / drop card click
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_browse(move || {
+            let mode = {
+                let s = state.borrow();
+                if s.is_busy {
+                    return;
+                }
+                s.mode
+            };
+            match mode {
+                AppMode::SingleFile => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Documents (.docx, .md, .txt)", &["docx", "md", "txt"])
+                        .add_filter("All supported files", SUPPORTED_EXTENSIONS)
+                        .pick_file()
+                    {
+                        {
+                            let mut s = state.borrow_mut();
+                            s.single_file = Some(path);
+                            s.scan_results.clear();
+                        }
+                        sync_input_ui(&ui_weak, &state);
+                        clear_scan_ui(&ui_weak);
+                        start_scan(&ui_weak, &state);
+                    }
+                }
+                AppMode::BatchFolder => {
+                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                        load_batch_folder(&ui_weak, &state, folder);
+                    }
+                }
+            }
+        });
+    }
+
+    // Cleanup level change
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_set_level(move |n| {
-            state.borrow_mut().level = level_from_i32(n);
-            refresh(&ui_weak, &state);
+            {
+                let mut s = state.borrow_mut();
+                s.level = level_from_i32(n);
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_level(level_to_i32(s.level));
+                    refresh_rules_coverage(&ui, &s);
+                }
+            }
+            if state.borrow().has_input() && !state.borrow().is_busy {
+                start_scan(&ui_weak, &state);
+            }
         });
     }
 
+    // Custom YAML/JSON rule pack picker (--pack)
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
-        ui.on_set_target(move |n| {
-            state.borrow_mut().target_idx = n;
-            refresh(&ui_weak, &state);
+        ui.on_load_pack(move || {
+            if state.borrow().is_busy {
+                return;
+            }
+            let Some(path) = rfd::FileDialog::new()
+                .add_filter("Rule packs (.yaml, .yml, .json)", &["yaml", "yml", "json"])
+                .pick_file()
+            else {
+                return;
+            };
+            apply_pack_path(&ui_weak, &state, path);
         });
     }
 
+    // Clear custom pack
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_clear_pack(move || {
+            {
+                let mut s = state.borrow_mut();
+                s.custom_pack = None;
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_has_pack(false);
+                    ui.set_pack_label("None (built-in rules only)".into());
+                    ui.set_status("Custom rule pack removed.".into());
+                    refresh_rules_coverage(&ui, &s);
+                }
+            }
+            if state.borrow().has_input() && !state.borrow().is_busy {
+                start_scan(&ui_weak, &state);
+            }
+        });
+    }
+
+    // Toggles
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_set_strip_metadata(move |v| {
+            state.borrow_mut().strip_metadata = v;
+            if state.borrow().has_input() && !state.borrow().is_busy {
+                start_scan(&ui_weak, &state);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_set_overwrite(move |v| {
+            state.borrow_mut().overwrite = v;
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_status(if v {
+                    "Overwrite enabled · Cleaning will replace original files in place.".into()
+                } else {
+                    "Safe mode · Cleaned copies will be saved as <filename>.cleaned.<ext>.".into()
+                });
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_set_dewatermark(move |v| {
+            state.borrow_mut().dewatermark = v;
+            if let Some(ui) = ui_weak.upgrade() {
+                refresh_rules_coverage(&ui, &state.borrow());
+            }
+            if state.borrow().has_input() && !state.borrow().is_busy {
+                start_scan(&ui_weak, &state);
+            }
+        });
+    }
+
+    // Output format conversion selector
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_set_target(move |idx| {
+            state.borrow_mut().target_idx = idx;
+            if state.borrow().has_input() && !state.borrow().is_busy {
+                start_scan(&ui_weak, &state);
+            }
+        });
+    }
+
+    // Batch file selector
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_select_batch_file(move |idx| {
+            let mut s = state.borrow_mut();
+            if idx >= 0 && (idx as usize) < s.scan_results.len() {
+                s.selected_batch_idx = idx as usize;
+                drop(s);
+                display_scan_results(&ui_weak, &state);
+            }
+        });
+    }
+
+    // Active tab switcher
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_set_active_tab(move |tab| {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_active_tab(tab);
+            }
+        });
+    }
+
+    // Scan / Preview Diff button
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_scan_preview(move || {
+            start_scan(&ui_weak, &state);
+        });
+    }
+
+    // Clean & Save (single-click export: sibling .cleaned.<ext> or overwrite)
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_clean_and_save(move || {
-            let (data, assets, suggested, out_ext) = {
+            start_clean(&ui_weak, &state, None);
+        });
+    }
+
+    // Save As… (single-file custom destination dialog)
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_save_as(move || {
+            let (file, opts) = {
                 let s = state.borrow();
-                let Some(data) = s.cleaned.clone() else {
+                if s.is_busy || s.mode != AppMode::SingleFile {
+                    return;
+                }
+                let Some(f) = s.single_file.clone() else {
                     return;
                 };
-                let suggested = match &s.file {
-                    Some(input) => cleaned_sibling_path(input, &s.out_ext)
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("cleaned.{}", s.out_ext)),
-                    None => format!("cleaned.{}", s.out_ext),
-                };
-                (data, s.assets.clone(), suggested, s.out_ext.clone())
+                (f, s.options())
             };
-            // Offer the filter as a hint, but never trust the dialog (or the user's
-            // edit of the name) to keep the extension: `resolve_save_path` appends a
-            // missing extension and corrects a stale one before we write.
+            let out_ext = match opts.target {
+                Some(t) => t.ext().to_string(),
+                None => file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("txt")
+                    .to_ascii_lowercase(),
+            };
+            let suggested = cleanup_core::cleaned_sibling_path(&file, &out_ext)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("cleaned.{out_ext}"));
             let Some(chosen) = rfd::FileDialog::new()
-                .add_filter("cleaned file", &[out_ext.as_str()])
+                .add_filter("Cleaned document", &[out_ext.as_str()])
                 .set_file_name(suggested)
                 .save_file()
             else {
                 return;
             };
-            let path = resolve_save_path(&chosen, &out_ext);
-            if let Some(ui) = ui_weak.upgrade() {
-                let msg = match cleanup_convert::write_assets(&path, &assets)
-                    .and_then(|()| std::fs::write(&path, &data))
+            start_clean(&ui_weak, &state, Some(chosen));
+        });
+    }
+
+    // Open Output Folder
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_open_output_folder(move || {
+            let dir = state.borrow().last_output_dir.clone();
+            if let Some(d) = dir {
+                if let Err(e) = open_folder_in_explorer(&d)
+                    && let Some(ui) = ui_weak.upgrade()
                 {
-                    Ok(()) => format!("Saved to {}", path.display()),
-                    Err(e) => format!("Save failed: {e}"),
-                };
-                ui.set_status(msg.into());
+                    ui.set_status(format!("Could not open folder: {e}").into());
+                }
             }
         });
     }
@@ -261,9 +577,391 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.run()
 }
 
-/// Embed the Inter font so the app looks identical on every OS. Slint 1.16 registers fonts
-/// through the fontique collection (gated behind the `unstable-fontique-08` feature); this must
-/// run after the backend is initialized by `AppWindow::new()`.
+fn handle_dropped_path(
+    ui_weak: &slint::Weak<AppWindow>,
+    state: &Rc<RefCell<AppState>>,
+    path: PathBuf,
+) {
+    if state.borrow().is_busy {
+        return;
+    }
+    if path.is_dir() {
+        load_batch_folder(ui_weak, state, path);
+        return;
+    }
+    // Check if user dropped a YAML rule pack.
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if lower == "yaml" || lower == "yml" {
+            apply_pack_path(ui_weak, state, path);
+            return;
+        }
+    }
+    if !is_supported_file(&path) {
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_has_error(true);
+            ui.set_status(
+                format!(
+                    "Unsupported file dropped: {} (use .docx, .md, .txt, .html, .pdf, or image)",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or("")
+                )
+                .into(),
+            );
+        }
+        return;
+    }
+    {
+        let mut s = state.borrow_mut();
+        s.mode = AppMode::SingleFile;
+        s.single_file = Some(path);
+        s.scan_results.clear();
+    }
+    sync_input_ui(ui_weak, state);
+    clear_scan_ui(ui_weak);
+    start_scan(ui_weak, state);
+}
+
+fn load_batch_folder(
+    ui_weak: &slint::Weak<AppWindow>,
+    state: &Rc<RefCell<AppState>>,
+    folder: PathBuf,
+) {
+    let files = discover_supported_files(&folder);
+    let count = files.len();
+    {
+        let mut s = state.borrow_mut();
+        s.mode = AppMode::BatchFolder;
+        s.batch_folder = Some(folder);
+        s.batch_files = files;
+        s.scan_results.clear();
+        s.selected_batch_idx = 0;
+    }
+    sync_input_ui(ui_weak, state);
+    clear_scan_ui(ui_weak);
+    if count == 0 {
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_status(
+                "No supported files (.docx, .md, .txt, .html, .pdf, images) found in that folder."
+                    .into(),
+            );
+        }
+    } else {
+        start_scan(ui_weak, state);
+    }
+}
+
+fn apply_pack_path(
+    ui_weak: &slint::Weak<AppWindow>,
+    state: &Rc<RefCell<AppState>>,
+    path: PathBuf,
+) {
+    match load_custom_pack(&path) {
+        Ok(loaded) => {
+            let label = format!("{} ({} rules)", loaded.title, loaded.rule_count);
+            {
+                let mut s = state.borrow_mut();
+                s.custom_pack = Some(loaded);
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_has_pack(true);
+                    ui.set_pack_label(label.into());
+                    ui.set_has_error(false);
+                    ui.set_status("Custom rule pack loaded.".into());
+                    refresh_rules_coverage(&ui, &s);
+                }
+            }
+            if state.borrow().has_input() {
+                start_scan(ui_weak, state);
+            }
+        }
+        Err(e) => {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_has_error(true);
+                ui.set_status(format!("Rule pack error: {e}").into());
+            }
+        }
+    }
+}
+
+fn sync_input_ui(ui_weak: &slint::Weak<AppWindow>, state: &Rc<RefCell<AppState>>) {
+    let Some(ui) = ui_weak.upgrade() else {
+        return;
+    };
+    let s = state.borrow();
+    ui.set_mode(match s.mode {
+        AppMode::SingleFile => 0,
+        AppMode::BatchFolder => 1,
+    });
+    ui.set_has_input(s.has_input());
+    ui.set_can_save(s.has_input());
+
+    match s.mode {
+        AppMode::SingleFile => {
+            if let Some(path) = &s.single_file {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Unknown");
+                ui.set_input_title(name.into());
+                ui.set_input_subtitle(
+                    format!("{} · Click or drop to replace", format_label_for_path(path)).into(),
+                );
+            } else {
+                ui.set_input_title("Drop a file or click Browse".into());
+                ui.set_input_subtitle(".docx, .md, .txt, .html, .pdf, or image".into());
+            }
+            ui.set_batch_file_names(ModelRc::default());
+        }
+        AppMode::BatchFolder => {
+            if let Some(folder) = &s.batch_folder {
+                let name = folder
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_else(|| folder.to_str().unwrap_or("Folder"));
+                ui.set_input_title(name.into());
+                ui.set_input_subtitle(
+                    format!("{} supported file(s) found", s.batch_files.len()).into(),
+                );
+                let names: Vec<slint::SharedString> = s
+                    .batch_files
+                    .iter()
+                    .map(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file")
+                            .into()
+                    })
+                    .collect();
+                ui.set_batch_file_names(ModelRc::new(VecModel::from(names)));
+            } else {
+                ui.set_input_title("Drop a folder or click Browse".into());
+                ui.set_input_subtitle("Scans .docx, .md, .txt & more recursively".into());
+                ui.set_batch_file_names(ModelRc::default());
+            }
+        }
+    }
+}
+
+fn clear_scan_ui(ui_weak: &slint::Weak<AppWindow>) {
+    let Some(ui) = ui_weak.upgrade() else {
+        return;
+    };
+    ui.set_did_scan(false);
+    ui.set_has_error(false);
+    ui.set_count_xml_tags(0);
+    ui.set_count_invisible(0);
+    ui.set_count_typography(0);
+    ui.set_count_metadata(0);
+    ui.set_count_flagged(0);
+    ui.set_diff_rows(ModelRc::default());
+    ui.set_summary_text("".into());
+    ui.set_progress(0.0);
+    ui.set_report_subtitle(
+        "Drop a .docx, .md, or .txt file (or choose a folder) and click Scan / Preview Diff."
+            .into(),
+    );
+}
+
+fn refresh_rules_coverage(ui: &AppWindow, state: &AppState) {
+    let mut text = rules_summary_text(state.level, state.custom_pack.as_ref());
+    text.push_str("\n────────────────────────────────────────────\n\n");
+    text.push_str(&coverage_summary_text());
+    ui.set_rules_coverage_text(text.into());
+}
+
+fn start_scan(ui_weak: &slint::Weak<AppWindow>, state: &Rc<RefCell<AppState>>) {
+    let (paths, opts, tx) = {
+        let mut s = state.borrow_mut();
+        if s.is_busy || !s.has_input() {
+            return;
+        }
+        s.is_busy = true;
+        (s.active_paths(), s.options(), s.worker_tx.clone())
+    };
+    if let Some(ui) = ui_weak.upgrade() {
+        ui.set_is_busy(true);
+        ui.set_has_error(false);
+        ui.set_progress(0.0);
+        ui.set_status(format!("Scanning {} file(s)…", paths.len()).into());
+    }
+
+    let total = paths.len().max(1);
+    std::thread::spawn(move || {
+        let mut results = Vec::with_capacity(paths.len());
+        for (idx, p) in paths.iter().enumerate() {
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let _ = tx.send(WorkerMsg::Progress {
+                fraction: idx as f32 / total as f32,
+                status: format!("Scanning {}/{}: {name}", idx + 1, total),
+            });
+            results.push(scan_file(p, &opts));
+        }
+        let _ = tx.send(WorkerMsg::ScanDone { results });
+    });
+}
+
+fn display_scan_results(ui_weak: &slint::Weak<AppWindow>, state: &Rc<RefCell<AppState>>) {
+    let Some(ui) = ui_weak.upgrade() else {
+        return;
+    };
+    let s = state.borrow();
+    if s.scan_results.is_empty() {
+        return;
+    }
+
+    // Aggregate badge counts across all scanned files in batch mode (or the single file).
+    let mut totals = CategoryCounts::default();
+    let mut err_count = 0usize;
+    for res in &s.scan_results {
+        if res.error.is_some() {
+            err_count += 1;
+        } else {
+            totals.merge(&res.counts);
+        }
+    }
+
+    ui.set_count_xml_tags(totals.xml_chat_tags as i32);
+    ui.set_count_invisible(totals.invisible_unicode as i32);
+    ui.set_count_typography(totals.ai_typography as i32);
+    ui.set_count_metadata(totals.metadata as i32);
+    ui.set_count_flagged(totals.total_flagged as i32);
+
+    let sel = s
+        .selected_batch_idx
+        .min(s.scan_results.len().saturating_sub(1));
+    let current = &s.scan_results[sel];
+    ui.set_selected_batch_idx(sel as i32);
+    ui.set_has_error(current.error.is_some() && s.scan_results.len() == 1);
+    ui.set_diff_rows(to_slint_diffs(&current.diffs));
+    ui.set_summary_text(current.summary_text.clone().into());
+
+    if s.scan_results.len() == 1 {
+        ui.set_report_subtitle(
+            format!(
+                "{} · {} editable diff row(s) previewed (original untouched)",
+                current.display_name,
+                current.diffs.len()
+            )
+            .into(),
+        );
+        ui.set_status(
+            if current.error.is_some() {
+                format!("Scan failed for {}.", current.display_name)
+            } else {
+                format!(
+                    "Scan complete · {} change(s) ready, {} flagged for review.",
+                    totals.total_applied, totals.total_flagged
+                )
+            }
+            .into(),
+        );
+    } else {
+        ui.set_report_subtitle(
+            format!(
+                "{} file(s) scanned ({} error(s)) · Showing diff for {}",
+                s.scan_results.len(),
+                err_count,
+                current.display_name
+            )
+            .into(),
+        );
+        ui.set_status(
+            format!(
+                "Batch scan complete · {} file(s), {} total change(s) ready, {} flagged.",
+                s.scan_results.len(),
+                totals.total_applied,
+                totals.total_flagged
+            )
+            .into(),
+        );
+    }
+    ui.set_progress(0.0);
+}
+
+fn start_clean(
+    ui_weak: &slint::Weak<AppWindow>,
+    state: &Rc<RefCell<AppState>>,
+    custom_dest: Option<PathBuf>,
+) {
+    let (paths, opts, tx) = {
+        let mut s = state.borrow_mut();
+        if s.is_busy || !s.has_input() {
+            return;
+        }
+        s.is_busy = true;
+        (s.active_paths(), s.options(), s.worker_tx.clone())
+    };
+    if let Some(ui) = ui_weak.upgrade() {
+        ui.set_is_busy(true);
+        ui.set_has_error(false);
+        ui.set_progress(0.0);
+        ui.set_status(format!("Cleaning {} file(s)…", paths.len()).into());
+    }
+
+    let total_files = paths.len();
+    let total = total_files.max(1);
+    std::thread::spawn(move || {
+        let mut saved = 0usize;
+        let mut skipped = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        let mut last_dir: Option<PathBuf> = None;
+        let mut last_saved_path: Option<PathBuf> = None;
+
+        for (idx, p) in paths.iter().enumerate() {
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let _ = tx.send(WorkerMsg::Progress {
+                fraction: idx as f32 / total as f32,
+                status: format!("Cleaning {}/{}: {name}", idx + 1, total),
+            });
+
+            match clean_file_to_outcome(p, &opts) {
+                Ok(outcome) => {
+                    let force_write = custom_dest.is_some() || total_files == 1;
+                    if !force_write && !outcome.changed {
+                        skipped += 1;
+                        continue;
+                    }
+                    let target_dest = if total_files == 1 {
+                        custom_dest.as_deref()
+                    } else {
+                        None
+                    };
+                    match write_outcome(&outcome, target_dest) {
+                        Ok(written) => {
+                            saved += 1;
+                            last_dir = written
+                                .parent()
+                                .filter(|par| !par.as_os_str().is_empty())
+                                .map(PathBuf::from)
+                                .or_else(|| Some(PathBuf::from(".")));
+                            last_saved_path = Some(written);
+                        }
+                        Err(e) => failed.push(format!("{name}: {e}")),
+                    }
+                }
+                Err(e) => failed.push(format!("{name}: {e}")),
+            }
+        }
+
+        let _ = tx.send(WorkerMsg::CleanDone {
+            total_files,
+            saved,
+            skipped,
+            failed,
+            last_dir,
+            last_saved_path,
+        });
+    });
+}
+
+/// Embed Inter fonts so the app renders crisply on every Windows 11 display.
 fn register_fonts() {
     use slint::fontique_08::fontique;
     let mut collection = slint::fontique_08::shared_collection();
@@ -278,188 +976,12 @@ fn register_fonts() {
     }
 }
 
-/// Run the pipeline (clean, then optionally convert) on the current file and update the UI.
-fn refresh(ui_weak: &slint::Weak<AppWindow>, state: &Rc<RefCell<State>>) {
-    let Some(ui) = ui_weak.upgrade() else {
-        return;
-    };
-    let (file, level, target_idx) = {
-        let s = state.borrow();
-        (s.file.clone(), s.level, s.target_idx)
-    };
-    let Some(path) = file else {
-        return;
-    };
-
-    ui.set_file_name(
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .into(),
-    );
-    ui.set_has_file(true);
-    ui.set_level(level_to_i32(level));
-    ui.set_target(target_idx);
-
-    let result = (|| -> anyhow::Result<PreparedOutput> {
-        let fmt = formatter_for_path(&path)?;
-        let bytes = std::fs::read(&path)?;
-        let doc = fmt.parse(&bytes)?;
-        let rules = builtin_rules();
-        let cx = Ctx::new(level);
-        let (out, report) = clean(fmt.as_ref(), &doc, &rules, &cx)?;
-
-        let mut detail = String::new();
-        if report.applied_by_rule.is_empty()
-            && report.flags.is_empty()
-            && report.container.is_empty()
-        {
-            detail.push_str(
-                "Everything looks clean.\n\nNo supported AI fingerprints were found in this document. Your copy is ready to save.\n",
-            );
-        } else {
-            if !report.applied_by_rule.is_empty() {
-                detail.push_str("Removed & normalized\n\n");
-                for (rule, n) in &report.applied_by_rule {
-                    detail.push_str(&format!("  {n}  {}\n", friendly_rule_name(rule)));
-                }
-            }
-            if !report.flagged_by_rule.is_empty() {
-                detail.push_str("\nLeft for your review\n\n");
-                for (rule, n) in &report.flagged_by_rule {
-                    detail.push_str(&format!("  {n}  {}\n", friendly_rule_name(rule)));
-                }
-                detail.push_str("\nThese items were not changed.\n");
-            }
-            if !report.container.is_empty() {
-                detail.push_str("\nDocument metadata\n\n");
-                for c in &report.container {
-                    detail.push_str(&format!(
-                        "  {} {}\n",
-                        if c.applied { "✓" } else { "•" },
-                        c.message
-                    ));
-                }
-                if report.container.iter().any(|c| c.scrubbable && !c.applied) {
-                    detail.push_str("\nChoose Aggressive to scrub the marked fields.\n");
-                }
-            }
-        }
-
-        // Clean-then-convert (only when the chosen target differs from the source format).
-        let src_ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("txt")
-            .to_ascii_lowercase();
-        let target = target_from_idx(target_idx).filter(|t| !t.is_same_as(fmt.id()));
-        let (final_bytes, assets, out_ext) = if let Some(t) = target {
-            let converted = cleanup_convert::convert_document(
-                fmt.id(),
-                &out,
-                t,
-                &cleanup_convert::ConvertOptions {
-                    level,
-                    ..cleanup_convert::ConvertOptions::default()
-                },
-            )?;
-            detail.push_str(&format!(
-                "\nOutput\n\nConverted to {} using {}.\n",
-                t.label(),
-                converted.report.engine
-            ));
-            detail.push_str("Layout is reconstructed; cross-format conversion may be lossy.\n");
-            for w in &converted.report.warnings {
-                detail.push_str(&format!("Review: {w}\n"));
-            }
-            (converted.bytes, converted.assets, t.ext().to_string())
-        } else {
-            (out, Vec::new(), src_ext)
-        };
-
-        Ok(PreparedOutput {
-            bytes: final_bytes,
-            assets,
-            out_ext,
-            cleaned: report.edits_applied + report.container.iter().filter(|c| c.applied).count(),
-            flagged: report.flags.len() + report.container.iter().filter(|c| !c.applied).count(),
-            detail,
-        })
-    })();
-
-    match result {
-        Ok(prepared) => {
-            {
-                let mut s = state.borrow_mut();
-                s.cleaned = Some(prepared.bytes);
-                s.assets = prepared.assets;
-                s.out_ext = prepared.out_ext;
-            }
-            ui.set_did_run(true);
-            ui.set_has_error(false);
-            ui.set_cleaned_count(prepared.cleaned as i32);
-            ui.set_flagged_count(prepared.flagged as i32);
-            ui.set_preview_text(prepared.detail.into());
-            ui.set_can_save(true);
-            ui.set_status("Ready to save · your original file stays untouched.".into());
-        }
-        Err(e) => {
-            let mut s = state.borrow_mut();
-            s.cleaned = None;
-            s.assets.clear();
-            drop(s);
-            ui.set_did_run(true);
-            ui.set_has_error(true);
-            ui.set_cleaned_count(0);
-            ui.set_flagged_count(0);
-            ui.set_preview_text(format!("{e}").into());
-            ui.set_can_save(false);
-            ui.set_status(
-                "Could not process this file. Choose another document to try again.".into(),
-            );
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{APP_NAME, friendly_rule_name, resolve_save_path};
-    use std::path::Path;
+    use super::APP_NAME;
 
     #[test]
-    fn report_labels_hide_internal_rule_ids() {
-        assert_eq!(
-            friendly_rule_name("markers.claude-prompt-fingerprint"),
-            "Claude Code prompt fingerprints"
-        );
-        assert_eq!(
-            friendly_rule_name("lexical.overused-verbs"),
-            "Overused verbs"
-        );
-        assert_eq!(
-            friendly_rule_name("unicode.spaces.normalize"),
-            "Unusual spaces"
-        );
-    }
-
-    #[test]
-    fn app_is_named_and_save_paths_always_carry_the_output_extension() {
+    fn app_name_matches_brand() {
         assert_eq!(APP_NAME, "LLM Cleanup by Olib AI");
-        assert_eq!(
-            resolve_save_path(Path::new("report"), "pdf"),
-            Path::new("report.pdf")
-        );
-        assert_eq!(
-            resolve_save_path(Path::new("report.cleaned"), "docx"),
-            Path::new("report.cleaned.docx")
-        );
-        assert_eq!(
-            resolve_save_path(Path::new("report.docx"), "md"),
-            Path::new("report.md")
-        );
-        assert_eq!(
-            resolve_save_path(Path::new("Report.PDF"), "pdf"),
-            Path::new("Report.PDF")
-        );
     }
 }

@@ -1,7 +1,17 @@
-import { ScrollView, ComboBox } from "std-widgets.slint";
+import { ScrollView, ComboBox, CheckBox, ProgressIndicator } from "std-widgets.slint";
 
-// A quiet, document-first interface: warm neutrals, crisp borders and one restrained
-// forest-green accent. Explicit panel bounds keep every control inside the window.
+// Clean, document-first Windows desktop interface over llm-cleanup:
+// warm neutrals, crisp borders, and one restrained forest-green accent.
+
+export struct DiffRowData {
+    location: string,
+    rule-label: string,
+    category-label: string,
+    category-kind: int, // 0=XML/Chat, 1=Invisible Unicode, 2=Typography, 3=Metadata, 4=Other
+    before-text: string,
+    after-text: string,
+    is-metadata: bool,
+}
 
 component LevelOption inherits Rectangle {
     in property <string> title;
@@ -9,39 +19,34 @@ component LevelOption inherits Rectangle {
     in property <bool> selected;
     callback clicked;
 
-    // `content` already carries the 12px padding, so size the card to its full height.
-    height: max(68px, content.preferred-height);
-    border-radius: 10px;
+    height: max(56px, content.preferred-height);
+    border-radius: 9px;
     border-width: 1px;
     border-color: selected ? #91aa9b : (touch.has-hover ? #bdc9c0 : #dde2db);
     background: selected ? #eaf0eb : (touch.has-hover ? #f7f9f5 : #ffffff);
     animate background { duration: 120ms; }
     animate border-color { duration: 120ms; }
 
-    // One padded column. The radio lives in the title row so the ring is always
-    // centered on the title's line box, and the description indents beneath it.
     content := VerticalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
-        padding-top: 12px;
-        padding-bottom: 12px;
-        spacing: 4px;
+        padding-left: 11px;
+        padding-right: 11px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 2px;
 
         HorizontalLayout {
-            spacing: 12px;
+            spacing: 9px;
             Rectangle {
-                width: 18px;
-                height: 18px;
-                // Fixed-size children are top-aligned inside a layout, so center the
-                // ring explicitly on this row (the same idiom Slint's CheckBox uses).
+                width: 16px;
+                height: 16px;
                 y: (parent.height - self.height) / 2;
-                border-radius: 9px;
+                border-radius: 8px;
                 border-width: 1.5px;
                 border-color: root.selected ? #265c4a : #aab2ab;
                 background: #ffffff;
                 Rectangle {
-                    x: 5px;
-                    y: 5px;
+                    x: 4px;
+                    y: 4px;
                     width: 8px;
                     height: 8px;
                     border-radius: 4px;
@@ -52,7 +57,7 @@ component LevelOption inherits Rectangle {
             Text {
                 text: root.title;
                 color: #202722;
-                font-size: 13px;
+                font-size: 12px;
                 font-weight: 600;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
@@ -61,16 +66,15 @@ component LevelOption inherits Rectangle {
         }
 
         HorizontalLayout {
-            spacing: 12px;
-            // Spacer matching the radio column keeps the description under the title.
+            spacing: 9px;
             Rectangle {
-                width: 18px;
+                width: 16px;
                 height: 1px;
             }
             Text {
                 text: root.description;
                 color: #717a73;
-                font-size: 11px;
+                font-size: 10px;
                 horizontal-stretch: 1;
                 wrap: word-wrap;
             }
@@ -83,55 +87,103 @@ component LevelOption inherits Rectangle {
     }
 }
 
-component Metric inherits Rectangle {
+component SummaryBadge inherits Rectangle {
     in property <string> value;
     in property <string> label;
     in property <brush> value-color;
+    in property <brush> bg-color;
+    in property <brush> border-tint;
 
-    height: 72px;
-    border-radius: 10px;
+    height: 54px;
+    border-radius: 9px;
     border-width: 1px;
-    border-color: #e5e9e2;
-    background: #f6f7f3;
+    border-color: root.border-tint;
+    background: root.bg-color;
     VerticalLayout {
-        padding: 12px;
-        spacing: 3px;
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 1px;
         alignment: center;
         Text {
             text: root.value;
             color: root.value-color;
-            font-size: 23px;
+            font-size: 18px;
             font-weight: 700;
             overflow: elide;
         }
         Text {
             text: root.label;
-            color: #68716b;
-            font-size: 11px;
+            color: #5b655e;
+            font-size: 10px;
+            font-weight: 600;
             overflow: elide;
         }
     }
 }
 
-component PrimaryButton inherits Rectangle {
+component SegmentedButton inherits Rectangle {
     in property <string> label;
-    in property <bool> enabled: true;
+    in property <bool> active;
     callback clicked;
 
-    width: 184px;
-    height: 46px;
-    border-radius: 9px;
-    background: !enabled ? #dce1dc : (touch.pressed ? #173d31 : (touch.has-hover ? #1d493b : #265c4a));
-    animate background { duration: 100ms; }
+    height: 32px;
+    border-radius: 7px;
+    background: root.active ? #ffffff : (touch.has-hover ? #eceee8 : transparent);
+    border-width: root.active ? 1px : 0px;
+    border-color: #d6dcd4;
+
     Text {
         text: root.label;
-        color: enabled ? #ffffff : #7c867e;
-        font-size: 13px;
-        font-weight: 600;
+        color: root.active ? #1e2521 : #646e67;
+        font-size: 11px;
+        font-weight: root.active ? 600 : 500;
         horizontal-alignment: center;
         vertical-alignment: center;
         overflow: elide;
     }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    in property <length> min-btn-width: 120px;
+    callback clicked;
+
+    min-width: root.min-btn-width;
+    height: 38px;
+    border-radius: 8px;
+    border-width: root.primary ? 0px : 1px;
+    border-color: !root.enabled ? #dce1dc : (touch.has-hover ? #91aa9b : #ccd4cc);
+    background: root.primary
+        ? (!root.enabled ? #dce1dc : (touch.pressed ? #173d31 : (touch.has-hover ? #1d493b : #265c4a)))
+        : (!root.enabled ? #f2f4f0 : (touch.pressed ? #e2e7e3 : (touch.has-hover ? #f4f7f5 : #ffffff)));
+    animate background { duration: 100ms; }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: root.primary
+                ? (root.enabled ? #ffffff : #7c867e)
+                : (root.enabled ? #24332c : #99a39b);
+            font-size: 12px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
@@ -139,65 +191,222 @@ component PrimaryButton inherits Rectangle {
     }
 }
 
+component DiffCard inherits Rectangle {
+    in property <DiffRowData> item;
+
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: #e2e6df;
+    background: #fbfcfa;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 7px;
+
+        // Card header: location, category pill, rule name
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+
+            Rectangle {
+                height: 20px;
+                border-radius: 5px;
+                background: #ecefe9;
+                HorizontalLayout {
+                    padding-left: 7px;
+                    padding-right: 7px;
+                    Text {
+                        text: root.item.location;
+                        color: #465049;
+                        font-size: 10px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 20px;
+                border-radius: 5px;
+                background: root.item.category-kind == 0 ? #efeaf8
+                    : (root.item.category-kind == 1 ? #e7f2f6
+                    : (root.item.category-kind == 2 ? #e7f0eb
+                    : (root.item.category-kind == 3 ? #f7efe2 : #eef0ed)));
+                HorizontalLayout {
+                    padding-left: 7px;
+                    padding-right: 7px;
+                    Text {
+                        text: root.item.category-label;
+                        color: root.item.category-kind == 0 ? #5b438f
+                            : (root.item.category-kind == 1 ? #1d5d73
+                            : (root.item.category-kind == 2 ? #265c4a
+                            : (root.item.category-kind == 3 ? #8c5c1d : #555e58)));
+                        font-size: 10px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Text {
+                text: root.item.rule-label;
+                color: #5e6861;
+                font-size: 11px;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+        }
+
+        // Side-by-side Before / After snippets
+        HorizontalLayout {
+            spacing: 8px;
+
+            Rectangle {
+                horizontal-stretch: 1;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: #eed6d6;
+                background: #fdf4f4;
+                VerticalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    padding-top: 7px;
+                    padding-bottom: 7px;
+                    Text {
+                        text: root.item.before-text;
+                        color: #7c2d2d;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: #cfe4d6;
+                background: #eef8f1;
+                VerticalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    padding-top: 7px;
+                    padding-bottom: 7px;
+                    Text {
+                        text: root.item.after-text;
+                        color: #1f5439;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "LLM Cleanup by Olib AI";
     icon: @image-url("icons/app-icon.svg");
     default-font-family: "Inter";
-    default-font-size: 14px;
-    preferred-width: 960px;
-    preferred-height: 740px;
-    min-width: 820px;
-    min-height: 700px;
-    background: #f3f4ef;
+    default-font-size: 13px;
+    preferred-width: 1140px;
+    preferred-height: 790px;
+    min-width: 920px;
+    min-height: 680px;
+    background: root.is-dragging ? #e6efe9 : #f3f4ef;
 
+    // Checked by scripts/check_versions.py — keep synchronized with Cargo.toml.
     in property <string> app-version: "0.3.5";
-    in property <string> file-name;
-    in property <bool> has-file;
-    in property <int> level: 1;
-    in-out property <int> target;
-    in property <bool> did-run;
-    in property <bool> has-error;
-    in property <int> cleaned-count;
-    in property <int> flagged-count;
-    in property <string> preview-text;
-    in property <string> status: "Your original file stays untouched.";
-    in property <bool> can-save;
 
+    // Input state
+    in property <bool> is-dragging: false;
+    in property <int> mode: 0; // 0 = Single File, 1 = Batch Folder
+    in property <string> input-title: "Drop a file or click Browse";
+    in property <string> input-subtitle: ".docx, .md, .txt, .html, .pdf, or image";
+    in property <bool> has-input: false;
+    in property <[string]> batch-file-names;
+    in-out property <int> selected-batch-idx: 0;
+
+    // Cleanup options
+    in property <int> level: 1; // 0 = Light, 1 = Standard, 2 = Aggressive
+    in property <string> light-desc: "Invisible Unicode & hidden residue";
+    in property <string> standard-desc: "Light + safe typography & phrasing";
+    in property <string> aggressive-desc: "Full strip + AI metadata scrub";
+    in property <string> pack-label: "None (built-in rules only)";
+    in property <bool> has-pack: false;
+    in-out property <bool> strip-metadata: true;
+    in-out property <bool> overwrite-original: false;
+    in-out property <bool> dewatermark: false;
+    in-out property <int> target: 0;
+
+    // Scan / report state
+    in property <bool> did-scan: false;
+    in property <bool> has-error: false;
+    in property <int> count-xml-tags: 0;
+    in property <int> count-invisible: 0;
+    in property <int> count-typography: 0;
+    in property <int> count-metadata: 0;
+    in property <int> count-flagged: 0;
+    in-out property <int> active-tab: 0; // 0 = Diff Preview, 1 = Summary, 2 = Rules & Coverage
+    in property <[DiffRowData]> diff-rows;
+    in property <string> summary-text;
+    in property <string> rules-coverage-text;
+    in property <string> report-subtitle: "Drop a .docx, .md, or .txt file (or choose a folder) and click Scan / Preview Diff.";
+
+    // Progress & export state
+    in property <bool> is-busy: false;
+    in property <float> progress: 0.0;
+    in property <bool> can-save: false;
+    in property <bool> has-output: false;
+    in property <string> status: "Offline · Your original files stay untouched until you save.";
+
+    // Callbacks
+    callback set-mode(int);
     callback browse();
     callback set-level(int);
+    callback load-pack();
+    callback clear-pack();
+    callback set-strip-metadata(bool);
+    callback set-overwrite(bool);
+    callback set-dewatermark(bool);
     callback set-target(int);
+    callback select-batch-file(int);
+    callback set-active-tab(int);
+    callback scan-preview();
     callback clean-and-save();
+    callback save-as();
+    callback open-output-folder();
 
     VerticalLayout {
         width: 100%;
         height: 100%;
-        padding: 26px;
-        spacing: 20px;
+        padding: 20px;
+        spacing: 14px;
 
-        // Product header: identity on the left, one meaningful trust cue on the right.
+        // Header
         HorizontalLayout {
-            height: 44px;
+            height: 42px;
             spacing: 12px;
             Image {
                 source: @image-url("icons/logo-mark.svg");
-                width: 40px;
-                height: 40px;
-                // A layout top-aligns fixed-size elements; center explicitly on the row.
+                width: 38px;
+                height: 38px;
                 y: (parent.height - self.height) / 2;
             }
             VerticalLayout {
-                spacing: 2px;
+                spacing: 1px;
                 alignment: center;
                 Text {
                     text: "LLM Cleanup";
                     color: #1e2521;
-                    font-size: 20px;
+                    font-size: 19px;
                     font-weight: 700;
                     overflow: elide;
                 }
                 Text {
-                    text: "by Olib AI · Document hygiene, without the guesswork";
-                    color: #788079;
+                    text: "by Olib AI · Offline AI fingerprint cleaner & diff viewer";
+                    color: #747d76;
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -205,15 +414,14 @@ export component AppWindow inherits Window {
             Rectangle { horizontal-stretch: 1; }
             Image {
                 source: @image-url("icons/shield-check.svg");
-                width: 18px;
-                height: 18px;
-                // A layout top-aligns fixed-size elements; center explicitly on the row.
+                width: 17px;
+                height: 17px;
                 y: (parent.height - self.height) / 2;
             }
             Text {
                 text: "Offline by design · v\{root.app-version}";
                 color: #566159;
-                font-size: 12px;
+                font-size: 11px;
                 font-weight: 600;
                 vertical-alignment: center;
                 overflow: elide;
@@ -222,52 +430,78 @@ export component AppWindow inherits Window {
 
         Rectangle { height: 1px; background: #dde1da; }
 
-        // Bind both columns to the available rectangle instead of letting their
-        // intrinsic content widths push the report beyond the window edge.
-        Rectangle {
+        // Main two-column workspace
+        HorizontalLayout {
             vertical-stretch: 1;
-            min-height: 462px;
+            spacing: 16px;
 
-            // Configuration column.
-            VerticalLayout {
-                x: 0;
-                y: 0;
-                width: 300px;
-                height: parent.height;
-                spacing: 18px;
-                alignment: start;
+            // Left configuration sidebar (scrollable on smaller windows)
+            sidebar-scroll := ScrollView {
+                width: 306px;
+                horizontal-stretch: 0;
 
                 VerticalLayout {
-                    spacing: 9px;
-                    Text {
-                        text: "Document";
-                        color: #3d4740;
-                        font-size: 12px;
-                        font-weight: 600;
+                    width: sidebar-scroll.visible-width - 4px;
+                    spacing: 13px;
+                    alignment: start;
+
+                    // Mode toggle
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "Input mode";
+                            color: #3d4740;
+                            font-size: 11px;
+                            font-weight: 600;
+                        }
+                        Rectangle {
+                            height: 38px;
+                            border-radius: 9px;
+                            background: #e5e8e2;
+                            HorizontalLayout {
+                                padding: 3px;
+                                spacing: 3px;
+                                SegmentedButton {
+                                    horizontal-stretch: 1;
+                                    label: "Single File";
+                                    active: root.mode == 0;
+                                    clicked => { root.set-mode(0); }
+                                }
+                                SegmentedButton {
+                                    horizontal-stretch: 1;
+                                    label: "Batch Folder";
+                                    active: root.mode == 1;
+                                    clicked => { root.set-mode(1); }
+                                }
+                            }
+                        }
                     }
+
+                    // Drop Zone / Picker card
                     Rectangle {
-                        height: 88px;
-                        border-radius: 11px;
-                        border-width: 1px;
-                        border-color: file-touch.has-hover ? #91a89a : #d9dfd8;
-                        background: file-touch.has-hover ? #fbfcfa : #ffffff;
+                        height: 82px;
+                        border-radius: 10px;
+                        border-width: root.is-dragging ? 2px : 1px;
+                        border-color: root.is-dragging ? #265c4a : (file-touch.has-hover ? #91a89a : #cfd7cf);
+                        background: root.is-dragging ? #e4f0e8 : (file-touch.has-hover ? #fbfcfa : #ffffff);
                         animate border-color { duration: 120ms; }
                         animate background { duration: 120ms; }
+
                         HorizontalLayout {
-                            padding: 14px;
-                            spacing: 12px;
+                            padding: 12px;
+                            spacing: 10px;
                             VerticalLayout {
-                                width: 40px;
+                                width: 38px;
                                 alignment: center;
                                 Rectangle {
-                                    width: 40px;
-                                    height: 40px;
-                                    border-radius: 9px;
+                                    width: 38px;
+                                    height: 38px;
+                                    border-radius: 8px;
                                     background: #eaf0eb;
                                     Image {
                                         source: @image-url("icons/upload.svg");
-                                        width: 21px;
-                                        height: 21px;
+                                        width: 19px;
+                                        height: 19px;
                                         x: (parent.width - self.width) / 2;
                                         y: (parent.height - self.height) / 2;
                                     }
@@ -276,89 +510,206 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 alignment: center;
-                                spacing: 5px;
+                                spacing: 3px;
                                 Text {
-                                    text: root.has-file ? root.file-name : "Choose a document";
-                                    color: #252c27;
-                                    font-size: 13px;
+                                    text: root.is-dragging ? "Release to load…" : root.input-title;
+                                    color: #202722;
+                                    font-size: 12px;
                                     font-weight: 600;
                                     overflow: elide;
                                 }
                                 Text {
-                                    text: root.has-file ? "Click to choose another file" : "Markdown, text, HTML, Word, PDF, or image";
-                                    color: #858d86;
-                                    font-size: 11px;
+                                    text: root.input-subtitle;
+                                    color: #778079;
+                                    font-size: 10px;
                                     overflow: elide;
                                 }
                             }
                             Text {
                                 text: "Browse";
                                 color: #265c4a;
-                                font-size: 12px;
+                                font-size: 11px;
                                 font-weight: 600;
                                 vertical-alignment: center;
                             }
                         }
+
                         file-touch := TouchArea {
                             mouse-cursor: pointer;
                             clicked => { root.browse(); }
                         }
                     }
-                }
 
-                VerticalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: "Cleanup strength";
-                        color: #3d4740;
-                        font-size: 12px;
-                        font-weight: 600;
+                    // Cleanup strength
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "Cleanup level";
+                            color: #3d4740;
+                            font-size: 11px;
+                            font-weight: 600;
+                        }
+                        LevelOption {
+                            title: "Light";
+                            description: root.light-desc;
+                            selected: root.level == 0;
+                            clicked => { root.set-level(0); }
+                        }
+                        LevelOption {
+                            title: "Standard";
+                            description: root.standard-desc;
+                            selected: root.level == 1;
+                            clicked => { root.set-level(1); }
+                        }
+                        LevelOption {
+                            title: "Aggressive";
+                            description: root.aggressive-desc;
+                            selected: root.level == 2;
+                            clicked => { root.set-level(2); }
+                        }
                     }
-                    LevelOption {
-                        title: "Light";
-                        description: "Invisible characters and hidden residue";
-                        selected: root.level == 0;
-                        clicked => { root.set-level(0); }
-                    }
-                    LevelOption {
-                        title: "Standard";
-                        description: "Light cleanup, plus safe typography";
-                        selected: root.level == 1;
-                        clicked => { root.set-level(1); }
-                    }
-                    LevelOption {
-                        title: "Aggressive";
-                        description: "Full cleanup and document metadata scrub";
-                        selected: root.level == 2;
-                        clicked => { root.set-level(2); }
-                    }
-                }
 
-                VerticalLayout {
-                    spacing: 9px;
-                    Text {
-                        text: "Output format";
-                        color: #3d4740;
-                        font-size: 12px;
-                        font-weight: 600;
+                    // Custom rule pack (--pack)
+                    VerticalLayout {
+                        spacing: 5px;
+                        Text {
+                            text: "Custom rule pack (--pack)";
+                            color: #3d4740;
+                            font-size: 11px;
+                            font-weight: 600;
+                        }
+                        Rectangle {
+                            height: 40px;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: #d7ddd5;
+                            background: #ffffff;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 6px;
+                                spacing: 6px;
+                                Text {
+                                    text: root.pack-label;
+                                    color: root.has-pack ? #265c4a : #7c857e;
+                                    font-size: 11px;
+                                    font-weight: root.has-pack ? 600 : 400;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Rectangle {
+                                    width: 24px;
+                                    height: 24px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 5px;
+                                    visible: root.has-pack;
+                                    background: clear-touch.has-hover ? #f4e8e8 : transparent;
+                                    Text {
+                                        text: "×";
+                                        color: #8c3f3f;
+                                        font-size: 14px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    clear-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.clear-pack(); }
+                                    }
+                                }
+                                Rectangle {
+                                    width: 64px;
+                                    height: 26px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 6px;
+                                    background: pack-touch.has-hover ? #dce6df : #eaf0eb;
+                                    Text {
+                                        text: "YAML…";
+                                        color: #265c4a;
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    pack-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.load-pack(); }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    ComboBox {
-                        width: 100%;
-                        height: 42px;
-                        model: ["Same as input", "Markdown (.md)", "Text (.txt)", "Word (.docx)", "PDF (.pdf)"];
-                        current-index <=> root.target;
-                        selected(value) => { root.set-target(self.current-index); }
+
+                    // Toggles card
+                    Rectangle {
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: #d7ddd5;
+                        background: #ffffff;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+
+                            Text {
+                                text: "Options";
+                                color: #3d4740;
+                                font-size: 11px;
+                                font-weight: 600;
+                            }
+
+                            CheckBox {
+                                text: "Strip .docx metadata & author";
+                                checked <=> root.strip-metadata;
+                                toggled => { root.set-strip-metadata(self.checked); }
+                            }
+
+                            CheckBox {
+                                text: "Overwrite original file(s)";
+                                checked <=> root.overwrite-original;
+                                toggled => { root.set-overwrite(self.checked); }
+                            }
+
+                            Text {
+                                text: root.overwrite-original
+                                    ? "⚠ Originals will be replaced in place."
+                                    : "Saves as <filename>.cleaned.<ext>.";
+                                color: root.overwrite-original ? #94652a : #7b847d;
+                                font-size: 10px;
+                                wrap: word-wrap;
+                            }
+
+                            CheckBox {
+                                text: "Dewatermark (5-gram disruption)";
+                                checked <=> root.dewatermark;
+                                toggled => { root.set-dewatermark(self.checked); }
+                            }
+                        }
+                    }
+
+                    // Output format conversion (Single File Mode only)
+                    VerticalLayout {
+                        spacing: 5px;
+                        visible: root.mode == 0;
+                        Text {
+                            text: "Output format";
+                            color: #3d4740;
+                            font-size: 11px;
+                            font-weight: 600;
+                        }
+                        ComboBox {
+                            width: 100%;
+                            height: 36px;
+                            model: ["Same as input", "Markdown (.md)", "Text (.txt)", "Word (.docx)", "PDF (.pdf)"];
+                            current-index <=> root.target;
+                            selected(value) => { root.set-target(self.current-index); }
+                        }
                     }
                 }
             }
 
-            // Report surface. Its right edge always tracks the main content's right edge.
+            // Right main inspection & diff surface
             Rectangle {
-                x: 322px;
-                y: 0;
-                width: parent.width - 322px;
-                height: parent.height;
-                border-radius: 13px;
+                horizontal-stretch: 1;
+                border-radius: 12px;
                 border-width: 1px;
                 border-color: #dde1da;
                 background: #ffffff;
@@ -367,106 +718,277 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     width: parent.width;
                     height: parent.height;
-                    padding: 22px;
-                    spacing: 16px;
+                    padding: 18px;
+                    spacing: 12px;
 
-                    VerticalLayout {
-                        spacing: 5px;
-                        Text {
-                            text: root.has-error ? "Unable to process document" : (root.did-run ? "Cleanup report" : "Ready when you are");
-                            color: #202722;
-                            font-size: 19px;
-                            font-weight: 700;
-                            overflow: elide;
+                    // Top row: heading + Scan button
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            alignment: center;
+                            Text {
+                                text: root.has-error
+                                    ? "Unable to process input"
+                                    : (root.did-scan ? "Scan & Diff Preview" : "Ready to inspect");
+                                color: #1e2521;
+                                font-size: 17px;
+                                font-weight: 700;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.report-subtitle;
+                                color: #717a73;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
                         }
-                        Text {
-                            text: root.has-error ? "The original file has not been changed." : (root.did-run ? "Review the changes before saving your copy." : "Choose a file to see a precise, itemized report.");
-                            color: #788079;
-                            font-size: 12px;
-                            wrap: word-wrap;
+                        ActionButton {
+                            label: root.is-busy ? "Working…" : "Scan / Preview Diff";
+                            primary: false;
+                            min-btn-width: 152px;
+                            enabled: root.has-input && !root.is-busy;
+                            clicked => { root.scan-preview(); }
                         }
                     }
 
+                    // Summary badge row
                     HorizontalLayout {
-                        spacing: 11px;
-                        Metric {
+                        spacing: 8px;
+                        SummaryBadge {
                             horizontal-stretch: 1;
-                            value: root.did-run && !root.has-error ? "\{root.cleaned-count}" : "—";
-                            label: "changes made";
-                            value-color: #2f6b50;
+                            value: root.did-scan && !root.has-error ? "\{root.count-xml-tags}" : "—";
+                            label: "XML / Chat Tags";
+                            value-color: #5b438f;
+                            bg-color: #f4f1fa;
+                            border-tint: #e2daf0;
                         }
-                        Metric {
+                        SummaryBadge {
                             horizontal-stretch: 1;
-                            value: root.did-run && !root.has-error ? "\{root.flagged-count}" : "—";
-                            label: "left for review";
-                            value-color: #94652a;
+                            value: root.did-scan && !root.has-error ? "\{root.count-invisible}" : "—";
+                            label: "Invisible Unicode";
+                            value-color: #1d5d73;
+                            bg-color: #eef6f8;
+                            border-tint: #d2e6ed;
+                        }
+                        SummaryBadge {
+                            horizontal-stretch: 1;
+                            value: root.did-scan && !root.has-error ? "\{root.count-typography}" : "—";
+                            label: "AI Typography";
+                            value-color: #265c4a;
+                            bg-color: #edf4ef;
+                            border-tint: #d4e3d9;
+                        }
+                        SummaryBadge {
+                            horizontal-stretch: 1;
+                            value: root.did-scan && !root.has-error ? "\{root.count-metadata}" : "—";
+                            label: "Metadata Fields";
+                            value-color: #8c5c1d;
+                            bg-color: #faf3e8;
+                            border-tint: #ebd9be;
+                        }
+                        SummaryBadge {
+                            horizontal-stretch: 1;
+                            value: root.did-scan && !root.has-error ? "\{root.count-flagged}" : "—";
+                            label: "Flagged Review";
+                            value-color: #5c655f;
+                            bg-color: #f5f6f3;
+                            border-tint: #e0e4dd;
+                        }
+                    }
+
+                    // Batch file switcher + view tabs row
+                    HorizontalLayout {
+                        spacing: 10px;
+
+                        Rectangle {
+                            height: 36px;
+                            width: 310px;
+                            border-radius: 8px;
+                            background: #eff1ec;
+                            HorizontalLayout {
+                                padding: 3px;
+                                spacing: 2px;
+                                SegmentedButton {
+                                    horizontal-stretch: 1;
+                                    label: "Diff Preview";
+                                    active: root.active-tab == 0;
+                                    clicked => { root.set-active-tab(0); }
+                                }
+                                SegmentedButton {
+                                    horizontal-stretch: 1;
+                                    label: "Summary";
+                                    active: root.active-tab == 1;
+                                    clicked => { root.set-active-tab(1); }
+                                }
+                                SegmentedButton {
+                                    horizontal-stretch: 1;
+                                    label: "Rules & Models";
+                                    active: root.active-tab == 2;
+                                    clicked => { root.set-active-tab(2); }
+                                }
+                            }
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            visible: root.mode == 1 && root.batch-file-names.length > 0;
+                            Text {
+                                text: "File:";
+                                color: #5f6962;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            ComboBox {
+                                width: 230px;
+                                height: 34px;
+                                model: root.batch-file-names;
+                                current-index <=> root.selected-batch-idx;
+                                selected(value) => { root.select-batch-file(self.current-index); }
+                            }
                         }
                     }
 
                     Rectangle { height: 1px; background: #e7eae4; }
 
+                    // Tab content area
                     Rectangle {
                         vertical-stretch: 1;
                         min-height: 0px;
                         clip: true;
 
-                        VerticalLayout {
-                            x: 0;
-                            y: 0;
+                        // TAB 0: Side-by-side Diff Preview
+                        Rectangle {
                             width: parent.width;
                             height: parent.height;
-                            visible: root.preview-text == "";
-                            alignment: center;
-                            spacing: 10px;
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            HorizontalLayout {
+                            visible: root.active-tab == 0;
+
+                            // Empty state
+                            VerticalLayout {
+                                width: parent.width;
+                                height: parent.height;
+                                visible: root.diff-rows.length == 0;
                                 alignment: center;
-                                Rectangle {
-                                    width: 48px;
-                                    height: 48px;
-                                    border-radius: 12px;
-                                    background: #f0f3ed;
-                                    Image {
-                                        source: @image-url("icons/upload.svg");
-                                        width: 23px;
-                                        height: 23px;
-                                        x: (parent.width - self.width) / 2;
-                                        y: (parent.height - self.height) / 2;
+                                spacing: 9px;
+                                padding-left: 24px;
+                                padding-right: 24px;
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 46px;
+                                        height: 46px;
+                                        border-radius: 12px;
+                                        background: #f0f3ed;
+                                        Image {
+                                            source: @image-url("icons/sparkles.svg");
+                                            width: 22px;
+                                            height: 22px;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: root.did-scan
+                                        ? (root.has-error ? "Scan failed — see Summary tab for details" : "No editable diffs found for this selection")
+                                        : "No scan results yet";
+                                    color: #364039;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: root.did-scan
+                                        ? "This document looks clean at the selected level, or only has review-only style flags."
+                                        : "Drag & drop .docx, .md, or .txt files onto this window, or click Browse, then inspect exact Before/After snippets before saving.";
+                                    color: #7d867f;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            // Diff rows
+                            VerticalLayout {
+                                width: parent.width;
+                                height: parent.height;
+                                visible: root.diff-rows.length > 0;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    padding-left: 10px;
+                                    padding-right: 16px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: "BEFORE (original — invisibles shown as [ZWSP], [NNBSP], …)";
+                                        color: #8f3d3d;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: "AFTER (cleaned output)";
+                                        color: #246144;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                    }
+                                }
+
+                                diff-scroll := ScrollView {
+                                    vertical-stretch: 1;
+                                    VerticalLayout {
+                                        width: diff-scroll.visible-width - 8px;
+                                        spacing: 8px;
+                                        alignment: start;
+                                        for diff-item in root.diff-rows : DiffCard {
+                                            item: diff-item;
+                                        }
                                     }
                                 }
                             }
-                            Text {
-                                text: "Nothing to review yet";
-                                color: #39423b;
-                                font-size: 14px;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                                overflow: elide;
-                            }
-                            Text {
-                                text: "Your document is analyzed locally. Formatting and structure stay intact.";
-                                color: #8a918b;
-                                font-size: 12px;
-                                horizontal-alignment: center;
-                                wrap: word-wrap;
-                            }
                         }
 
-                        results-scroll := ScrollView {
+                        // TAB 1: Itemized Summary
+                        summary-scroll := ScrollView {
                             x: 0;
                             y: 0;
                             width: parent.width;
                             height: parent.height;
-                            visible: root.preview-text != "";
+                            visible: root.active-tab == 1;
                             VerticalLayout {
-                                width: results-scroll.visible-width;
-                                padding-right: 8px;
+                                width: summary-scroll.visible-width - 8px;
                                 alignment: start;
                                 Text {
-                                    text: root.preview-text;
-                                    color: root.has-error ? #9b493f : #465049;
-                                    font-size: 13px;
+                                    text: root.summary-text == ""
+                                        ? "Run Scan / Preview Diff to see the itemized breakdown of removed, normalized, flagged, and metadata items."
+                                        : root.summary-text;
+                                    color: root.has-error ? #9b493f : #3f4942;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // TAB 2: Active Rules & Provider Coverage
+                        rules-scroll := ScrollView {
+                            x: 0;
+                            y: 0;
+                            width: parent.width;
+                            height: parent.height;
+                            visible: root.active-tab == 2;
+                            VerticalLayout {
+                                width: rules-scroll.visible-width - 8px;
+                                alignment: start;
+                                Text {
+                                    text: root.rules-coverage-text;
+                                    color: #3f4942;
+                                    font-size: 11px;
                                     wrap: word-wrap;
                                 }
                             }
@@ -476,27 +998,63 @@ export component AppWindow inherits Window {
             }
         }
 
+        // Bottom footer bar: status + progress bar + export actions
         HorizontalLayout {
-            height: 46px;
-            spacing: 14px;
-            Image {
-                source: @image-url("icons/shield-check.svg");
-                width: 16px;
-                height: 16px;
-                // A layout top-aligns fixed-size elements; center explicitly on the row.
-                y: (parent.height - self.height) / 2;
-            }
-            Text {
-                text: root.status;
-                color: root.has-error ? #9b493f : #717a73;
-                font-size: 11px;
-                vertical-alignment: center;
+            height: 44px;
+            spacing: 10px;
+
+            VerticalLayout {
                 horizontal-stretch: 1;
-                overflow: elide;
+                alignment: center;
+                spacing: 4px;
+
+                HorizontalLayout {
+                    spacing: 7px;
+                    Image {
+                        source: @image-url("icons/shield-check.svg");
+                        width: 15px;
+                        height: 15px;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    Text {
+                        text: root.status;
+                        color: root.has-error ? #9b493f : #5f6962;
+                        font-size: 11px;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                }
+
+                ProgressIndicator {
+                    height: 6px;
+                    progress: root.progress;
+                    visible: root.is-busy || root.progress > 0.0;
+                }
             }
-            PrimaryButton {
-                label: "Save cleaned file";
-                enabled: root.can-save;
+
+            ActionButton {
+                label: "Open Output Folder";
+                primary: false;
+                min-btn-width: 146px;
+                enabled: root.has-output && !root.is-busy;
+                clicked => { root.open-output-folder(); }
+            }
+
+            ActionButton {
+                label: "Save As…";
+                primary: false;
+                min-btn-width: 96px;
+                visible: root.mode == 0;
+                enabled: root.can-save && !root.is-busy;
+                clicked => { root.save-as(); }
+            }
+
+            ActionButton {
+                label: root.mode == 1 ? "Clean & Save All" : "Clean & Save";
+                primary: true;
+                min-btn-width: 148px;
+                enabled: root.can-save && !root.is-busy;
                 clicked => { root.clean-and-save(); }
             }
         }

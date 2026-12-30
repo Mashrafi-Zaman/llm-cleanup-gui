@@ -139,9 +139,47 @@ aiclean coverage
 aiclean coverage --provider anthropic
 ```
 
-### Desktop app
+### Desktop app (`aiclean-gui.exe`)
 
-Launch **LLM Cleanup by Olib AI** (`aiclean-gui`, or `LLM Cleanup by Olib AI.app` on macOS; the version is shown in the header). Choose a file, pick a cleanup level and an output format, review exactly what changed, and save — the saved name automatically gains the selected format's extension if it is missing (and a stale extension from another format is corrected).
+Launch **LLM Cleanup by Olib AI** (`aiclean-gui.exe` on Windows, built with `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` so no blank console window opens on launch; the workspace version is shown in the header).
+
+What the upgraded Windows GUI supports — wired directly into `cleanup-core`, `cleanup-formats`, `cleanup-rules`, and `cleanup-convert` with zero CLI shelling:
+
+- **Drag-and-drop & native Windows pickers (`rfd`)**: Drop `.docx`, `.md`, `.txt`, `.html`, `.pdf`, images, or whole folders straight onto the window, or use **Browse** in **Single File** or **Batch Folder** mode. Dropping a `.yaml`/`.yml` file loads it as a custom rule pack.
+- **Cleanup controls**: Radio cards for **Light**, **Standard**, and **Aggressive** with live rule counts from `builtin_rules()`, optional custom `.yaml`/`.yml`/`.json` rule pack loader (`--pack`), and independent toggles for:
+  - **Strip `.docx` metadata & author properties** (`docProps/core.xml`, `docProps/app.xml`, AI custom properties, C2PA stores)
+  - **Overwrite original file(s)** vs. saving safe `<filename>.cleaned.<ext>` copies
+  - **Dewatermark** (opt-in deterministic 5-gram window disruption)
+- **Non-destructive Scan / Preview Diff**: Inspect files before changing anything, with category summary badges (**XML / Chat Tags**, **Invisible Unicode**, **AI Typography**, **Metadata Fields**, **Flagged Review**) and a scrollable **side-by-side Before / After diff viewer** (invisible Unicode characters like `U+200B` and `U+202F` are rendered visibly as `[ZWSP]`, `[NNBSP]`, etc.).
+- **Rules & Models tab**: Browse active rules for the selected level alongside the live provider coverage catalogue (`cleanup_rules::coverage()`).
+- **Single-click Clean & Export**: **Clean & Save** / **Clean & Save All** runs on a background thread with a progress bar, **Save As…** lets you pick a custom destination or convert formats (`.md`, `.txt`, `.docx`, `.pdf`), and **Open Output Folder** opens the destination folder in Windows Explorer.
+
+#### Building locally on Windows
+
+```powershell
+# Build both CLI and GUI release binaries
+cargo build --release -p cleanup-cli -p cleanup-gui
+# Outputs:
+#   target/release/aiclean.exe
+#   target/release/aiclean-gui.exe
+
+# Run GUI unit tests (includes DOCX tag/ZWSP/em-dash/metadata verification)
+cargo test -p cleanup-gui
+```
+
+> **Note:** On Windows with MinGW (`*-pc-windows-gnu`), if your user profile path contains spaces and `WinLibs` `ld.exe` reports a `default-manifest.o` path-splitting error, point Cargo at Rust's bundled self-contained GCC linker:
+> ```powershell
+> $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained\x86_64-w64-mingw32-gcc.exe"
+> cargo +stable build --release -p cleanup-cli -p cleanup-gui
+> ```
+
+#### Automated Releases
+
+Pushing any `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds and publishes:
+- `aiclean-windows-amd64.exe` (static-CRT single-file CLI)
+- `aiclean-gui-windows-amd64.exe` (standalone Windows GUI executable)
+- `aiclean-gui-windows-amd64.zip` (portable bundle with app-local Visual C++ runtime DLLs via `scripts/package-windows.ps1 -Verify`)
+- `SHA256SUMS.txt`
 
 ## Security
 

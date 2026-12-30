@@ -15,6 +15,8 @@ cleanup-core = { workspace = true }
 cleanup-formats = { workspace = true }
 cleanup-rules = { workspace = true }
 cleanup-convert = { workspace = true }
+quick-xml = { workspace = true }
+zip = { workspace = true }
 slint = { workspace = true, features = ["unstable-fontique-08", "unstable-winit-030"] }
 rfd = { workspace = true }
 anyhow = { workspace = true }

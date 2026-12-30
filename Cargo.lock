@@ -922,9 +922,11 @@ dependencies = [
  "cleanup-core",
  "cleanup-formats",
  "cleanup-rules",
+ "quick-xml 0.42.0",
  "rfd",
  "slint",
  "slint-build",
+ "zip 9.1.0",
 ]
 
 [[package]]
