@@ -47,7 +47,7 @@ rfd = "0.17.2"
 # 0.41.0+ is patched for RUSTSEC-2026-0194 / RUSTSEC-2026-0195
 # (quadratic attribute parsing and unbounded namespace allocation on untrusted XML);
 # 0.42.0 adopts UTF-8 `&str` event types and tightens namespace binding caps.
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # PDF stream (FlateDecode) inflate/deflate only. Already resolved in Cargo.lock as the
 # `zip` crate's Deflate backend; declaring it directly adds no new crate to the tree.
